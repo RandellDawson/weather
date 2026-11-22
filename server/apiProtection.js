@@ -1,7 +1,7 @@
 const { rateLimit } = require('express-rate-limit');
 
 const ALLOWED_ORIGINS = new Set([
-  'https://weather.randelldawson.com',
+  'https://weather.randydawson.com',
   'http://localhost:3000',
   'http://127.0.0.1:3000',
   'http://localhost:3001',
