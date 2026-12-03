@@ -134,8 +134,15 @@ async function getDashboard(req, res) {
   // Explicit reload bypasses provider caches; existing endpoint rate limits still apply.
   const forceRefresh = req.query.refresh === '1';
   const key = latitude.toFixed(3) + ',' + longitude.toFixed(3);
+  const streaming = req.query.stream === '1';
+  const emit = data => { if (!res.destroyed) res.write(JSON.stringify(data) + '\n'); };
+  const finish = data => streaming ? (emit({ final: true, data }), res.end()) : res.json(data);
   const cached = cache.get(key);
-  if (!forceRefresh && cached && cached.expires > Date.now()) return res.json(cached.data);
+  if (streaming) {
+    res.set({'Content-Type':'application/x-ndjson', 'Cache-Control':'no-store', 'X-Accel-Buffering':'no'});
+    res.flushHeaders();
+  }
+  if (!forceRefresh && cached && cached.expires > Date.now()) return finish(cached.data);
   try {
     const forecastUrl = new URL('https://api.open-meteo.com/v1/forecast');
     Object.entries({
@@ -154,12 +161,17 @@ async function getDashboard(req, res) {
     currentUrl.searchParams.delete('daily');
     currentUrl.searchParams.delete('forecast_days');
     currentUrl.searchParams.set('current', 'temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,weather_code,cloud_cover,wind_speed_10m,wind_gusts_10m,surface_pressure,wind_direction_10m,is_day');
+    const track = (name, promise) => promise.then(value => {
+      if (streaming) emit({ partial: name, value });
+      return value;
+    });
+    const placePromise = getCensusPlace(latitude, longitude, key);
     const [hourlyResult, dailyResult, currentResult, nwsResult, weatherApiResult] = await Promise.allSettled([
-      cachedForecast(hourlyCache, key, hourlyUrl, HOURLY_TTL, forceRefresh),
-      cachedForecast(dailyCache, key, dailyUrl, DAILY_TTL, forceRefresh),
-      json(currentUrl),
-      getNws(latitude, longitude, key, forceRefresh),
-      getWeatherApi(latitude, longitude, key, forceRefresh)
+      track('hourly', cachedForecast(hourlyCache, key, hourlyUrl, HOURLY_TTL, forceRefresh)),
+      track('daily', cachedForecast(dailyCache, key, dailyUrl, DAILY_TTL, forceRefresh)),
+      track('current', json(currentUrl)),
+      track('nws', getNws(latitude, longitude, key, forceRefresh)),
+      track('weatherapi', getWeatherApi(latitude, longitude, key, forceRefresh))
     ]);
     for (const [name, result] of [['hourly', hourlyResult], ['daily', dailyResult], ['current', currentResult]]) {
       if (result.status === 'rejected') console.warn('Open-Meteo ' + name + ' unavailable:', result.reason.message);
@@ -192,7 +204,7 @@ async function getDashboard(req, res) {
     }
     const currentSource = usableObservation(nws?.selected?.observation) ? 'NWS' : Number.isFinite(weatherapi?.current?.temp_f) ? 'WeatherAPI.com' : 'Open-Meteo';
     const hourlySource = validNwsHourly(nws?.hourly) ? 'NWS' : validWeatherApiHourly(weatherapi) ? 'WeatherAPI.com' : 'Open-Meteo';
-    const censusPlace = await getCensusPlace(latitude, longitude, key);
+    const censusPlace = await placePromise;
     const data = {
       coordinates: { latitude, longitude },
       forecast: { ...(dailyResult.status === 'fulfilled' ? dailyResult.value : hourlyResult.status === 'fulfilled' ? hourlyResult.value : {}), timezone: dailyResult.status === 'fulfilled' ? dailyResult.value.timezone : hourlyResult.status === 'fulfilled' ? hourlyResult.value.timezone : weatherapi?.location?.tz_id || 'UTC', daily, hourly, current },
@@ -210,12 +222,13 @@ async function getDashboard(req, res) {
     cache.set(key, { expires: Date.now() + TTL, data });
     if (lastGood.size >= 200) lastGood.delete(lastGood.keys().next().value);
     lastGood.set(key, data);
-    res.set('Cache-Control', 'private, max-age=120');
-    return res.json(data);
+    if (!streaming) res.set('Cache-Control', 'private, max-age=120');
+    return finish(data);
   } catch (error) {
     console.error('Dashboard weather error:', error.message);
     const previous = lastGood.get(key);
-    if (previous) { res.set('Cache-Control', 'no-store'); return res.json({...previous, stale: true}); }
+    if (previous) { if (!streaming) res.set('Cache-Control', 'no-store'); return finish({...previous, stale: true}); }
+    if (streaming) { emit({error:'Weather services temporarily unavailable'}); return res.end(); }
     return res.status(502).json({ error: 'Weather services temporarily unavailable' });
   }
 }
