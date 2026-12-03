@@ -395,6 +395,72 @@ let lastSuccessfulRefresh = 0;
 let loading = false;
 // A browser navigation reload triggers one uncached provider fetch.
 let reloadPending = performance.getEntriesByType('navigation').some(entry => entry.type === 'reload');
+// Assemble a provisional dashboard from providers that have already responded.
+// The final server snapshot remains authoritative for source selection and caching.
+function provisionalDashboard(parts) {
+  const w = parts.weatherapi?.current;
+  const days = parts.weatherapi?.forecast?.forecastday || [];
+  const nws = parts.nws?.selected;
+  const obs = nws?.observation;
+  const age = Date.now() - Date.parse(obs?.timestamp);
+  const useNws = Number.isFinite(obs?.temperature?.value) && age >= -300000 && age <= 5400000;
+  const current = parts.current?.current || {
+    time: new Date().toISOString(), is_day: w?.is_day ?? 1, weather_code: -1,
+    temperature_2m: w?.temp_f ?? null
+  };
+  const nwsHourly = parts.nws?.hourly || [];
+  const apiHourly = days.flatMap(d => d.hour || []);
+  const validNws = nwsHourly.filter(p => Date.parse(p.endTime) > Date.now()).slice(0,24);
+  const hourlySource = validNws.length === 24 && validNws.every(p => Number.isFinite(p.temperature) && p.shortForecast)
+    ? 'NWS' : apiHourly.filter(h => Number(h.time_epoch)*1000 >= Date.now()).length >= 24 ? 'WeatherAPI.com' : 'Open-Meteo';
+  const daily = parts.daily?.daily || {time:days.map(d=>d.date),weather_code:[],temperature_2m_min:[],temperature_2m_max:[],precipitation_probability_max:[]};
+  return {
+    forecast: {timezone:parts.daily?.timezone || parts.hourly?.timezone, current,
+      hourly:parts.hourly?.hourly || {time:[],temperature_2m:[],weather_code:[],precipitation_probability:[]}, daily},
+    nws, nwsHourly, weatherapi:w, weatherapiHourly:apiHourly, weatherapiDaily:days,
+    location:parts.weatherapi?.location ? {city:parts.weatherapi.location.name,region:parts.weatherapi.location.region} : null,
+    sources:{current:useNws?'NWS':Number.isFinite(w?.temp_f)?'WeatherAPI.com':'Open-Meteo',hourly:hourlySource,forecast:parts.daily?'Open-Meteo':'WeatherAPI.com'}
+  };
+}
+async function readDashboard(response, selectedPlace) {
+  if (!response.ok || !response.headers.get('content-type')?.includes('application/x-ndjson')) {
+    const data = await response.json();
+    if (!response.ok) {
+      const error = new Error(data.error || 'Request failed');
+      error.retryable = response.status >= 500 || response.status === 429;
+      throw error;
+    }
+    return data;
+  }
+  const reader = response.body.getReader(), decoder = new TextDecoder(), parts = {};
+  let buffer = '', final;
+  function consume(line) {
+    if (!line.trim()) return;
+    const event = JSON.parse(line);
+    if (event.error) throw new Error(event.error);
+    if (event.final) { final = event.data; return; }
+    if (event.partial && event.value) {
+      parts[event.partial] = event.value;
+      const data = provisionalDashboard(parts);
+      render(data, selectedPlace);
+      if (!parts.current && !data.nws?.observation && !data.weatherapi) $('conditions').textContent = 'Loading current conditions…';
+      if (!$('hourly').children.length) $('hourly').textContent = 'Loading hourly forecast…';
+      if (!$('daily').children.length) $('daily').textContent = 'Loading daily forecast…';
+    }
+  }
+  try {
+    while (true) {
+      const {done,value} = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value,{stream:true});
+      const lines = buffer.split('\n'); buffer = lines.pop();
+      lines.forEach(consume);
+    }
+    buffer += decoder.decode(); consume(buffer);
+    if (!final) throw new Error('Incomplete weather response');
+    return final;
+  } finally { await reader.cancel().catch(()=>{}); }
+}
 async function load(lat,lon,selectedPlace = null, requestedRefresh = false) {
   if (loading) return false;
   loading = true;
@@ -405,13 +471,8 @@ async function load(lat,lon,selectedPlace = null, requestedRefresh = false) {
     let data;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const response = await fetch('/api/dashboard?' + new URLSearchParams({lat,lon,...(forceRefresh && attempt === 0 ? {refresh:'1'} : {})}), {cache:'no-store'});
-        data = await response.json();
-        if (!response.ok) {
-          const error = new Error(data.error || 'Request failed');
-          error.retryable = response.status >= 500 || response.status === 429;
-          throw error;
-        }
+        const response = await fetch('/api/dashboard?' + new URLSearchParams({lat,lon,stream:'1',...(forceRefresh && attempt === 0 ? {refresh:'1'} : {})}), {cache:'no-store'});
+        data = await readDashboard(response, selectedPlace);
         break;
       } catch (error) {
         if (attempt || error.retryable === false) throw error;
