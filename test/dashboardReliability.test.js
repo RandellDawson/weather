@@ -39,6 +39,12 @@ test('dashboard uses WeatherAPI when all Open-Meteo calls fail, then serves last
     assert.equal(body.sources.forecast,'WeatherAPI.com');
     assert.equal(body.forecast.timezone,'America/Denver');
     assert.equal(body.forecast.daily.time.length,1);
+    const streamed = await originalFetch(url + '&stream=1');
+    assert.match(streamed.headers.get('content-type'), /application\/x-ndjson/);
+    const events = (await streamed.text()).trim().split('\n').map(JSON.parse);
+    assert(events.some(event => event.partial === 'weatherapi'));
+    assert.equal(events.at(-1).final,true);
+    assert.equal(events.at(-1).data.sources.current,'WeatherAPI.com');
     allFail=true;
     const second=await originalFetch(url);
     assert.equal(second.status,200);
